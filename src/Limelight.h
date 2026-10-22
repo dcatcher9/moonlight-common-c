@@ -561,6 +561,13 @@ typedef void(*ConnListenerGameSourceStatus)(uint8_t state, uint8_t provider,
                                             uint16_t sourceWidth, uint16_t sourceHeight,
                                             uint16_t packedWidth, uint16_t packedHeight);
 
+// Stream gamma v1: 0x300C request / 0x300D ACK, negotiated independently in SDP.
+// This callback runs on the control receive thread and must return promptly.
+typedef void(*ConnListenerStreamGammaAck)(uint8_t status, uint8_t requestedMode,
+    uint8_t appliedMode, uint32_t requestId, uint32_t generation, float whiteNits);
+bool LiIsStreamGammaSupported(void);
+int LiSendStreamGamma(uint8_t mode, uint32_t requestId);
+
 // Authored DualSense haptics captured from the host's virtual USB audio
 // endpoint. PCM is signed 16-bit little-endian, interleaved haptic-left then
 // haptic-right. The buffer is valid only for the duration of the callback.
@@ -636,6 +643,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerDs5HapticsPcm ds5HapticsPcm;
     ConnListenerDs5HapticsIrV2 ds5HapticsIrV2;
     ConnListenerGameSourceStatus gameSourceStatus;
+    ConnListenerStreamGammaAck streamGammaAck;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap

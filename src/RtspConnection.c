@@ -16,6 +16,7 @@ static char urlAddr[URLSAFESTRING_LEN];
 static bool useEnet;
 static char* controlStreamId;
 static bool encryptedRtspEnabled;
+unsigned int StreamGammaVersion;
 
 static PPLT_CRYPTO_CONTEXT encryptionCtx;
 static PPLT_CRYPTO_CONTEXT decryptionCtx;
@@ -930,6 +931,7 @@ bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
 
 // Perform RTSP Handshake with the streaming server machine as part of the connection process
 int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
+    StreamGammaVersion = 0;
     int ret;
 
     LC_ASSERT(RtspPortNumber != 0);
@@ -1141,6 +1143,13 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         // Look for the Sunshine feature flags in the SDP attributes
         if (!parseSdpAttributeToUInt(response.payload, "x-ss-general.featureFlags", &SunshineFeatureFlags)) {
             SunshineFeatureFlags = 0;
+        }
+
+        // Enable stream gamma v1 only for an exact host attribute and a registered ACK callback
+        StreamGammaVersion = 0;
+        if (IS_SUNSHINE() && ListenerCallbacks.streamGammaAck != NULL &&
+                supportsStreamGammaV1Sdp(response.payload)) {
+            StreamGammaVersion = 1;
         }
 
         // Look for the Sunshine encryption flags in the SDP attributes

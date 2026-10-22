@@ -1,6 +1,7 @@
 #include "Limelight-internal.h"
 #include "Ds5HapticsStream.h"
 #include "Ds5HapticsIrStream.h"
+#include <math.h>
 
 // This is a private header, but it just contains some time macros
 #include <enet/time.h>
@@ -1380,6 +1381,35 @@ static bool dispatchAuthoredHaptics(PNVCTL_ENET_PACKET_HEADER_V1 packet, int pac
     return false;
 }
 
+static bool dispatchStreamGammaAck(PNVCTL_ENET_PACKET_HEADER_V1 packet, int packetLength) {
+    if (packet->type != 0x300D) {
+        return false;
+    }
+    if (!LiIsStreamGammaSupported() || ListenerCallbacks.streamGammaAck == NULL) {
+        return true;
+    }
+    const uint8_t* payload = (const uint8_t*)(packet + 1);
+    if (packetLength != (int)sizeof(*packet) + 16 || payload[0] != 1 ||
+            payload[1] > 3 || payload[2] > 2 || payload[3] > 2 ||
+            (payload[1] == 0 && payload[2] != payload[3])) {
+        return true;
+    }
+    BYTE_BUFFER bb;
+    uint32_t requestId, generation, whiteBits;
+    float whiteNits;
+    BbInitializeWrappedBuffer(&bb, (char*)payload, 4, 12, BYTE_ORDER_LITTLE);
+    BbGet32(&bb, &requestId);
+    BbGet32(&bb, &generation);
+    BbGet32(&bb, &whiteBits);
+    memcpy(&whiteNits, &whiteBits, sizeof(whiteNits));
+    if (generation == 0 || !isfinite(whiteNits) || whiteNits < 40 || whiteNits > 1000) {
+        return true;
+    }
+    ListenerCallbacks.streamGammaAck(payload[1], payload[2], payload[3],
+        requestId, generation, whiteNits);
+    return true;
+}
+
 static void controlReceiveThreadFunc(void* context) {
     int err;
 
@@ -1540,6 +1570,10 @@ static void controlReceiveThreadFunc(void* context) {
             enet_packet_destroy(event.packet);
 
             // All below codepaths must free ctlHdr!!!
+            if (dispatchStreamGammaAck(ctlHdr, packetLength)) {
+                free(ctlHdr);
+                continue;
+            }
 
             // Process HDR data immediately to update global HDR enabled state and HDR metadata.
             // The actual client callback will be invoked in the async callback thread.
@@ -2445,6 +2479,26 @@ int LiSendSetVideoModeV2(uint8_t desiredMode, uint32_t requestId,
         ENET_PACKET_FLAG_RELIABLE,
         false
     );
+}
+
+bool LiIsStreamGammaSupported(void) {
+    return StreamGammaVersion == 1 && packetTypes == packetTypesGen7Enc &&
+        ListenerCallbacks.streamGammaAck != NULL;
+}
+
+int LiSendStreamGamma(uint8_t mode, uint32_t requestId) {
+    BYTE_BUFFER bb;
+    uint8_t payload[8];
+    if (!LiIsStreamGammaSupported() || mode > 2 || requestId == 0) {
+        return -1;
+    }
+    BbInitializeWrappedBuffer(&bb, (char*)payload, 0, sizeof(payload), BYTE_ORDER_LITTLE);
+    BbPut8(&bb, 1);
+    BbPut8(&bb, mode);
+    BbPut16(&bb, 0);
+    BbPut32(&bb, requestId);
+    return sendMessageAndForget(0x300C, sizeof(payload), payload,
+        CTRL_CHANNEL_SERVERCTL, ENET_PACKET_FLAG_RELIABLE, false);
 }
 
 int LiSendHostSbsTelemetrySubscription(bool enabled, bool focused,

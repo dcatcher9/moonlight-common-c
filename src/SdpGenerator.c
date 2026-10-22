@@ -286,6 +286,9 @@ static PSDP_OPTION getAttributesList(char*urlSafeAddr, int videoPacketSizeMaximu
             ListenerCallbacks.ds5HapticsPcm != NULL, ListenerCallbacks.ds5HapticsIrV2 != NULL);
         snprintf(payloadStr, sizeof(payloadStr), "%u", moonlightFeatureFlags);
         err |= addAttributeString(&optionHead, "x-ml-general.featureFlags", payloadStr);
+        if (StreamGammaVersion == 1) {
+            err |= addAttributeString(&optionHead, "x-ml-video.streamGammaVersion", "1");
+        }
 
         // New-style control stream encryption is low overhead, so we enable it any time it is supported
         if (EncryptionFeaturesSupported & SS_ENC_CONTROL_V2) {

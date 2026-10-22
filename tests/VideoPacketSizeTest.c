@@ -18,6 +18,7 @@ uint32_t EncryptionFeaturesSupported;
 uint32_t EncryptionFeaturesRequested;
 uint32_t EncryptionFeaturesEnabled;
 uint32_t SunshineFeatureFlags;
+unsigned int StreamGammaVersion;
 bool AudioEncryptionEnabled;
 bool HighQualitySurroundSupported;
 bool HighQualitySurroundEnabled;
