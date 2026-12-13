@@ -1,5 +1,21 @@
 #include "Limelight-internal.h"
 
+// Live ACKs and telemetry may race shutdown. Only access process-lifetime scalar
+// state from those callers, never the queue mutex or storage that teardown frees.
+// These counters and the capacity are independent, not a publication of frame data.
+#if defined(_MSC_VER) && !defined(__clang__)
+typedef volatile LONG VIDEO_ATOMIC;
+#define VIDEO_LOAD(p) ((uint32_t)InterlockedCompareExchange((p), 0, 0))
+#define VIDEO_STORE(p, value) ((void)InterlockedExchange((p), (LONG)(value)))
+#define VIDEO_ADD(p, value) ((void)InterlockedExchangeAdd((p), (LONG)(value)))
+#else
+#include <stdatomic.h>
+typedef _Atomic(uint32_t) VIDEO_ATOMIC;
+#define VIDEO_LOAD(p) atomic_load_explicit((p), memory_order_relaxed)
+#define VIDEO_STORE(p, value) atomic_store_explicit((p), (value), memory_order_relaxed)
+#define VIDEO_ADD(p, value) ((void)atomic_fetch_add_explicit((p), (value), memory_order_relaxed))
+#endif
+
 // Uncomment to test 3 byte Annex B start sequences with GFE
 //#define FORCE_3_BYTE_START_SEQUENCES
 
@@ -31,19 +47,126 @@ static bool idrFrameProcessed;
 static unsigned int consecutiveFrameDrops;
 
 static LINKED_BLOCKING_QUEUE decodeUnitQueue;
+static VIDEO_ATOMIC desiredDecodeFrameRate;
+static VIDEO_ATOMIC videoFramesReceived;
+static VIDEO_ATOMIC videoFrameGaps;
+static VIDEO_ATOMIC decoderDroppedFrames;
+static VIDEO_ATOMIC decoderRecoveryPending;
+// Only the RTP receive thread advances the sequence baseline.
+static bool haveReassembledFrame;
+static uint32_t lastReassembledFrame;
+
+// Only the receive thread mutates queue policy. An interruption may release
+// many intact dependent frames together. A slow decoder with normally spaced
+// arrivals must still hit the ordinary bound.
+#define DECODE_BURST_MIN_GAP_MS 50
+#define DECODE_BURST_WINDOW_MS 35
+static int normalDecodeQueueLimit;
+static uint64_t lastDecodeArrivalMs;
+static uint64_t decodeBurstStartMs;
+static uint64_t nextDecodeBurstLogMs;
 
 // Buffered submission must absorb short codec stalls without allowing a stale-video cliff.
-// Bound the queue to roughly 75 ms of video, with practical limits for low/high frame rates.
-static int getDecodeUnitQueueLimit(void) {
-    int frameLimit = (StreamConfig.fps * 75 + 999) / 1000;
+static int getDecodeUnitQueueLimit(int fps, int durationMs, int maxFrames) {
+    // Fractional rates are signalled in thousandths of a frame per second.
+    int64_t divisor = fps >= 1000 ? 1000000 : 1000;
+    int64_t frameLimit = ((int64_t)fps * durationMs + divisor - 1) / divisor;
 
     if (frameLimit < 3) {
         return 3;
     }
-    if (frameLimit > 8) {
-        return 8;
+    if (frameLimit > maxFrames) {
+        return maxFrames;
     }
-    return frameLimit;
+    return (int)frameLimit;
+}
+
+void LiSetVideoDecoderFrameRate(int fps) {
+    if (fps > 0) {
+        // Publish both limits through one rate, including fractional rates.
+        VIDEO_STORE(&desiredDecodeFrameRate, fps);
+    }
+}
+
+uint32_t LiGetVideoFramesReceived(void) {
+    return VIDEO_LOAD(&videoFramesReceived);
+}
+
+uint32_t LiGetVideoFrameGaps(void) {
+    return VIDEO_LOAD(&videoFrameGaps);
+}
+
+uint32_t LiGetVideoDecoderDroppedFrames(void) {
+    return VIDEO_LOAD(&decoderDroppedFrames);
+}
+
+void recordReassembledVideoFrame(uint32_t frameNumber) {
+    if (haveReassembledFrame) {
+        uint32_t delta = frameNumber - lastReassembledFrame;
+        if (delta > 1 && delta <= INT32_MAX) {
+            VIDEO_ADD(&videoFrameGaps, delta - 1);
+        }
+    }
+    haveReassembledFrame = true;
+    lastReassembledFrame = frameNumber;
+    VIDEO_ADD(&videoFramesReceived, 1);
+}
+
+static int offerDecodeUnit(PQUEUED_DECODE_UNIT qdu, bool independentRestart) {
+    int fps = (int)VIDEO_LOAD(&desiredDecodeFrameRate);
+    int desired = getDecodeUnitQueueLimit(fps, 75, 8);
+    uint64_t now = qdu->decodeUnit.enqueueTimeMs;
+    if (lastDecodeArrivalMs && now - lastDecodeArrivalMs >= DECODE_BURST_MIN_GAP_MS) {
+        decodeBurstStartMs = now;
+    }
+    lastDecodeArrivalMs = now;
+
+    // One queue operation in steady state. Recheck every offer while a
+    // temporary slot exists, even if the decoder consumed a frame meanwhile.
+    if (desired == normalDecodeQueueLimit && decodeUnitQueue.sizeBound == desired) {
+        int result = LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry);
+        if (result != LBQ_BOUND_EXCEEDED) {
+            return result;
+        }
+    }
+
+    PltLockMutex(&decodeUnitQueue.mutex);
+    if (decodeUnitQueue.shutdown || decodeUnitQueue.draining) {
+        PltUnlockMutex(&decodeUnitQueue.mutex);
+        return LBQ_INTERRUPTED;
+    }
+    // Retain the old normal limit across a downshift until references drain.
+    int count = decodeUnitQueue.currentSize;
+    if (desired > normalDecodeQueueLimit || count < desired) {
+        normalDecodeQueueLimit = desired;
+    }
+    uint64_t age = 0;
+    int burstLimit = getDecodeUnitQueueLimit(fps, 150, 16);
+    if (count >= normalDecodeQueueLimit) {
+        // Never retain a pointer to a queued DU after releasing this lock.
+        PQUEUED_DECODE_UNIT oldest = decodeUnitQueue.head->data;
+        age = now - oldest->decodeUnit.enqueueTimeMs;
+        if (independentRestart || count >= burstLimit ||
+                !decodeBurstStartMs || now - decodeBurstStartMs > DECODE_BURST_WINDOW_MS ||
+                age > DECODE_BURST_WINDOW_MS) {
+            PltUnlockMutex(&decodeUnitQueue.mutex);
+            return LBQ_BOUND_EXCEEDED;
+        }
+        // This is the only producer. The queue can only shrink before offer.
+        decodeUnitQueue.sizeBound = count + 1;
+    }
+    else {
+        decodeUnitQueue.sizeBound = normalDecodeQueueLimit;
+    }
+    PltUnlockMutex(&decodeUnitQueue.mutex);
+
+    int result = LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry);
+    if (result == LBQ_SUCCESS && count >= normalDecodeQueueLimit && now >= nextDecodeBurstLogMs) {
+        nextDecodeBurstLogMs = now + 1000;
+        Limelog("Video decode burst: normal=%d slot=%d limit=%d oldest=%u ms\n",
+                normalDecodeQueueLimit, count + 1, burstLimit, (unsigned)age);
+    }
+    return result;
 }
 
 typedef struct _BUFFER_DESC {
@@ -74,7 +197,15 @@ typedef struct _LENTRY_INTERNAL {
 
 // Init
 void initializeVideoDepacketizer(int pktSize) {
-    LbqInitializeLinkedBlockingQueue(&decodeUnitQueue, getDecodeUnitQueueLimit());
+    normalDecodeQueueLimit = getDecodeUnitQueueLimit(StreamConfig.fps, 75, 8);
+    lastDecodeArrivalMs = decodeBurstStartMs = nextDecodeBurstLogMs = 0;
+    VIDEO_STORE(&desiredDecodeFrameRate, StreamConfig.fps);
+    VIDEO_STORE(&videoFramesReceived, 0);
+    VIDEO_STORE(&videoFrameGaps, 0);
+    VIDEO_STORE(&decoderDroppedFrames, 0);
+    VIDEO_STORE(&decoderRecoveryPending, 0);
+    haveReassembledFrame = false;
+    LbqInitializeLinkedBlockingQueue(&decodeUnitQueue, normalDecodeQueueLimit);
 
     nextFrameNumber = 1;
     startFrameNumber = 0;
@@ -146,17 +277,20 @@ static void dropFrameState(void) {
 }
 
 // Cleanup the list of decode units
-static void freeDecodeUnitList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
+static uint32_t freeDecodeUnitList(PLINKED_BLOCKING_QUEUE_ENTRY entry) {
     PLINKED_BLOCKING_QUEUE_ENTRY nextEntry;
+    uint32_t count = 0;
 
     while (entry != NULL) {
         nextEntry = entry->flink;
 
         // Complete this with a failure status
         LiCompleteVideoFrame(entry->data, DR_CLEANUP);
+        count++;
 
         entry = nextEntry;
     }
+    return count;
 }
 
 void stopVideoDepacketizer(void) {
@@ -480,6 +614,46 @@ static bool isIdrFrameStart(PBUFFER_DESC buffer) {
     }
 }
 
+// The ordinary IDR label can also mean a parameter set or an HEVC CRA.
+// Discard an entire dependency chain only for a self-contained restart.
+static bool canReplaceQueuedFrames(PDECODE_UNIT unit) {
+    PLENTRY entry = unit->bufferList;
+    if (unit->frameType != FRAME_TYPE_IDR || !entry || entry->length <= 0) {
+        return false;
+    }
+    if (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_AV1) {
+        // As on initial startup, AV1 uses the frame header's keyframe flag.
+        return entry->bufferType == BUFFER_TYPE_PICDATA;
+    }
+    bool hevc = (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H265) != 0;
+    if (hevc) {
+        if (entry->bufferType != BUFFER_TYPE_VPS) {
+            return false;
+        }
+        entry = entry->next;
+    }
+    if (!entry || entry->bufferType != BUFFER_TYPE_SPS ||
+            !entry->next || entry->next->bufferType != BUFFER_TYPE_PPS) {
+        return false;
+    }
+    entry = entry->next->next;
+    if (!entry || entry->bufferType != BUFFER_TYPE_PICDATA || entry->length <= 0) {
+        return false;
+    }
+    BUFFER_DESC picture = {entry->data, 0, (unsigned int)entry->length};
+    BUFFER_DESC start;
+    // Require a complete NAL header and some picture data in this fragment.
+    if (!getAnnexBStartSequence(&picture, &start) ||
+            picture.length <= start.length + (hevc ? 2u : 1u)) {
+        return false;
+    }
+    uint8_t nal = (uint8_t)entry->data[start.length];
+    if (hevc) {
+        return HEVC_NAL_TYPE(nal) == 19 || HEVC_NAL_TYPE(nal) == 20;
+    }
+    return (NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) && H264_NAL_TYPE(nal) == 5;
+}
+
 // Reassemble the frame with the given frame number
 static void reassembleFrame(int frameNumber) {
     if (nalChainHead != NULL) {
@@ -515,6 +689,7 @@ static void reassembleFrame(int frameNumber) {
             // Invoke the key frame callback if needed
             if (nalChainHead->bufferType != BUFFER_TYPE_PICDATA || qdu->decodeUnit.frameType == FRAME_TYPE_IDR) {
                 qdu->decodeUnit.frameType = FRAME_TYPE_IDR;
+                VIDEO_STORE(&decoderRecoveryPending, 0);
                 notifyKeyFrameReceived();
             }
             else {
@@ -525,10 +700,23 @@ static void reassembleFrame(int frameNumber) {
             nalChainDataLength = 0;
 
             if ((VideoCallbacks.capabilities & CAPABILITY_DIRECT_SUBMIT) == 0) {
-                if (LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry) == LBQ_BOUND_EXCEEDED) {
+                bool independentRestart = canReplaceQueuedFrames(&qdu->decodeUnit);
+                int result = offerDecodeUnit(qdu, independentRestart);
+                if (result == LBQ_BOUND_EXCEEDED && independentRestart) {
+                    // Already have the IDR that an overflow would request.
+                    uint32_t flushed = freeDecodeUnitList(LbqFlushQueueItems(&decodeUnitQueue));
+                    VIDEO_ADD(&decoderDroppedFrames, flushed);
+                    result = LbqOfferQueueItem(&decodeUnitQueue, qdu, &qdu->entry);
+                }
+                if (result == LBQ_INTERRUPTED) {
+                    LiCompleteVideoFrame(qdu, DR_CLEANUP);
+                    return;
+                }
+                if (result == LBQ_BOUND_EXCEEDED) {
                     Limelog("Video decode unit queue overflow\n");
 
                     // RFI recovery is not supported here
+                    VIDEO_STORE(&decoderRecoveryPending, 1);
                     waitingForIdrFrame = true;
 
                     // Clear NAL state for the frame that we failed to enqueue
@@ -539,8 +727,9 @@ static void reassembleFrame(int frameNumber) {
                     // Free the DU we were going to queue
                     free(qdu);
 
-                    // Free all frames in the decode unit queue
-                    freeDecodeUnitList(LbqFlushQueueItems(&decodeUnitQueue));
+                    // Count only actually flushed entries plus this rejected frame.
+                    uint32_t flushed = freeDecodeUnitList(LbqFlushQueueItems(&decodeUnitQueue));
+                    VIDEO_ADD(&decoderDroppedFrames, flushed + 1);
 
                     // Request an IDR frame to recover
                     LiRequestIdrFrame();
@@ -731,10 +920,12 @@ static void processAvcHevcRtpPayloadSlow(PBUFFER_DESC currentPos, PLENTRY_INTERN
 // an IDR frame
 void requestDecoderRefresh(void) {
     // Wait for the next IDR frame
+    VIDEO_STORE(&decoderRecoveryPending, 1);
     waitingForIdrFrame = true;
     
     // Flush the decode unit queue
-    freeDecodeUnitList(LbqFlushQueueItems(&decodeUnitQueue));
+    uint32_t flushed = freeDecodeUnitList(LbqFlushQueueItems(&decodeUnitQueue));
+    VIDEO_ADD(&decoderDroppedFrames, flushed);
     
     // Request the receive thread drop its state
     // on the next call. We can't do it here because
@@ -1085,6 +1276,9 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
         // If we can't submit this frame due to a discontinuity in the bitstream,
         // inform the host (if needed) and drop the data.
         if (waitingForIdrFrame || waitingForRefInvalFrame) {
+            if (VIDEO_LOAD(&decoderRecoveryPending)) {
+                VIDEO_ADD(&decoderDroppedFrames, 1);
+            }
             // IDR wait takes priority over RFI wait (and an IDR frame will satisfy both)
             if (waitingForIdrFrame) {
                 Limelog("Waiting for IDR frame\n");
@@ -1125,6 +1319,7 @@ static void processRtpPayload(PNV_VIDEO_PACKET videoPacket, int length,
                 dropStatePending = false;
             }
             else {
+                VIDEO_ADD(&decoderDroppedFrames, 1);
                 dropFrameState();
                 return;
             }

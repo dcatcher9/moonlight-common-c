@@ -524,6 +524,8 @@ static void stageCompleteFecBlock(PRTP_VIDEO_QUEUE queue) {
 }
 
 static void submitCompletedFrame(PRTP_VIDEO_QUEUE queue) {
+    // Count the frame once, before decoder recovery can reject any of its packets.
+    recordReassembledVideoFrame(queue->currentFrameNumber);
     while (queue->completedFecBlockList.count > 0) {
         PRTPV_QUEUE_ENTRY entry = queue->completedFecBlockList.head;
 

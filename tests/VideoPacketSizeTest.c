@@ -1,5 +1,6 @@
 #include "Limelight-internal.h"
 #include "SdpPacketSize.h"
+#include "VideoReceiveTiming.h"
 #include "rs.h"
 
 // Keep checks active in RelWithDebInfo, which is also used for local transport validation.
@@ -44,7 +45,8 @@ void exitLowLatencyMode(void) { assert(false); }
 int enet_initialize(void) { assert(false); return -1; }
 void enet_deinitialize(void) { assert(false); }
 
-uint64_t LiGetMillis(void) { return 100; }
+static uint64_t nowMs = 100;
+uint64_t LiGetMillis(void) { return nowMs; }
 bool LiGetCurrentHostDisplayHdrMode(void) { return false; }
 bool isReferenceFrameInvalidationEnabled(void) { return false; }
 bool isReferenceFrameInvalidationSupportedByDecoder(void) { return false; }
@@ -52,7 +54,7 @@ void LiRequestIdrFrame(void) { ++idrRequests; }
 void notifyKeyFrameReceived(void) {}
 void connectionReceivedCompleteFrame(uint32_t frameIndex) { assert(frameIndex == (uint32_t)expectedFrameNumber); }
 void connectionDetectedFrameLoss(uint32_t first, uint32_t last) { (void)first; (void)last; assert(false); }
-void connectionSawFrame(uint32_t frameIndex) { assert(frameIndex == 1); }
+void connectionSawFrame(uint32_t frameIndex) { assert(frameIndex == (uint32_t)expectedFrameNumber); }
 void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS status) { (void)status; }
 void addrToUrlSafeString(struct sockaddr_storage* addr, char* str, size_t size) {
     (void)addr;
@@ -273,6 +275,7 @@ static void recoverPacket(int maximum, int lostIndex, int codec, bool sourceIdSu
         assert(RtpvAddPacket(&queue, rtp, clearBytes, entry) == RTPF_RET_QUEUED);
     }
     assert(delivered == 1);
+    assert(LiGetVideoFramesReceived() == 1 && LiGetVideoFrameGaps() == 0);
     RtpvCleanupQueue(&queue);
     reed_solomon_release(rs);
     destroyVideoDepacketizer();
@@ -368,6 +371,279 @@ static void sourceIdentityHeaders(void) {
     destroyVideoDepacketizer();
 }
 
+// One short-header frame through the real RTP queue, depacketizer and bounded
+// decoder queue. No delivery occurs until the test explicitly consumes a frame.
+static void offerVideoPayload(PRTP_VIDEO_QUEUE queue, int number, bool keyframe,
+                              const uint8_t* payload, int length) {
+    const int size = MAX_RTP_HEADER_SIZE + sizeof(NV_VIDEO_PACKET) + 8 + length;
+    unsigned char* bytes = calloc(1, RtpvQueueEntryOffset(size) + sizeof(RTPV_QUEUE_ENTRY));
+    assert(bytes);
+    PRTP_PACKET rtp = (PRTP_PACKET)bytes;
+    rtp->header = 0x80 | FLAG_EXTENSION;
+    rtp->sequenceNumber = (uint16_t)(number - 1);
+    rtp->timestamp = number * 1000;
+    PNV_VIDEO_PACKET packet = (PNV_VIDEO_PACKET)(bytes + MAX_RTP_HEADER_SIZE);
+    packet->frameIndex = LE32(number);
+    packet->streamPacketIndex = LE32((uint32_t)(number - 1) << 8);
+    packet->flags = FLAG_SOF | FLAG_EOF | FLAG_CONTAINS_PIC_DATA;
+    packet->fecInfo = LE32(1U << 22);
+    unsigned char* header = (unsigned char*)(packet + 1);
+    header[0] = 1;
+    header[3] = keyframe ? 2 : 1;
+    header[4] = 8 + length;
+    memcpy(header + 8, payload, length);
+    expectedFrameNumber = number;
+    PRTPV_QUEUE_ENTRY entry = (PRTPV_QUEUE_ENTRY)(bytes + RtpvQueueEntryOffset(size));
+    assert(RtpvAddPacket(queue, rtp, size, entry) == RTPF_RET_QUEUED);
+}
+
+static void offerVideoFrame(PRTP_VIDEO_QUEUE queue, int number, bool keyframe) {
+    static const uint8_t av1[] = {0x12, 0, 0};
+    static const uint8_t avcIdr[] = {0,0,0,1,0x67,1, 0,0,0,1,0x68,1, 0,0,0,1,0x65,1};
+    static const uint8_t avcP[] = {0,0,0,1,0x41,1};
+    static const uint8_t hevcIdr[] = {
+        0,0,0,1,64,1,128, 0,0,0,1,66,1,128, 0,0,0,1,68,1,128, 0,0,0,1,38,1,128
+    };
+    static const uint8_t hevcP[] = {0,0,0,1,2,1,128};
+    if (NegotiatedVideoFormat == VIDEO_FORMAT_H265) {
+        offerVideoPayload(queue, number, keyframe, keyframe ? hevcIdr : hevcP,
+                          keyframe ? sizeof(hevcIdr) : sizeof(hevcP));
+    }
+    else if (NegotiatedVideoFormat == VIDEO_FORMAT_H264) {
+        offerVideoPayload(queue, number, keyframe, keyframe ? avcIdr : avcP,
+                          keyframe ? sizeof(avcIdr) : sizeof(avcP));
+    }
+    else {
+        offerVideoPayload(queue, number, keyframe, av1, sizeof(av1));
+    }
+}
+
+static void consumeVideoFrame(int number, int status) {
+    VIDEO_FRAME_HANDLE handle;
+    PDECODE_UNIT frame;
+    assert(LiPollNextVideoFrame(&handle, &frame));
+    assert(frame->frameNumber == number);
+    LiCompleteVideoFrame(handle, status);
+}
+
+static void startBufferedVideo(PRTP_VIDEO_QUEUE queue, int fps, int codec) {
+    StreamConfig.fps = fps;
+    StreamConfig.packetSize = 1392;
+    VideoCallbacks.capabilities = 0;
+    NegotiatedVideoFormat = codec;
+    initializeVideoDepacketizer(StreamConfig.packetSize);
+    RtpvInitializeQueue(queue);
+    offerVideoFrame(queue, 1, true);
+    consumeVideoFrame(1, DR_OK);
+}
+
+static void stopBufferedVideo(PRTP_VIDEO_QUEUE queue) {
+    stopVideoDepacketizer();
+    RtpvCleanupQueue(queue);
+    destroyVideoDepacketizer();
+}
+
+static int burstLogs;
+static void countBurstLogs(const char* format, ...) {
+    if (strstr(format, "Video decode burst")) ++burstLogs;
+}
+
+static void decodeQueueBurst(int codec) {
+    RTP_VIDEO_QUEUE queue;
+    startBufferedVideo(&queue, 90, codec);
+    int before = idrRequests;
+    burstLogs = 0;
+    ListenerCallbacks.logMessage = countBurstLogs;
+    // Simulate a previously drained stream, then eleven complete frames
+    // delivered in 10 ms after a 110 ms interruption. No consumer until then.
+    nowMs += 110;
+    for (int i = 2; i <= 12; i++, nowMs++) offerVideoFrame(&queue, i, false);
+    fprintf(stderr, "%s 90 FPS, 110 ms gap, 11-frame burst: queued=%d dropped=%u IDR requests=%d\n",
+            codec == VIDEO_FORMAT_H265 ? "HEVC" : "AV1", LiGetPendingVideoFrames(),
+            LiGetVideoDecoderDroppedFrames(), idrRequests - before);
+    assert(LiGetPendingVideoFrames() == 11 && idrRequests == before);
+    assert(LiGetVideoDecoderDroppedFrames() == 0 && LiGetVideoFrameGaps() == 0);
+    for (int i = 2; i <= 12; i++) consumeVideoFrame(i, DR_OK);
+    // A genuine decoder stall after catch-up still overflows on frame eight.
+    for (int i = 13; i <= 20; i++) {
+        nowMs += 11;
+        offerVideoFrame(&queue, i, false);
+    }
+    assert(idrRequests == before + 1 && LiGetVideoDecoderDroppedFrames() == 8);
+    assert(burstLogs == 1);
+    ListenerCallbacks.logMessage = NULL;
+    stopBufferedVideo(&queue);
+}
+
+static void decodeBurstCap(int fps, int cap) {
+    RTP_VIDEO_QUEUE queue;
+    startBufferedVideo(&queue, 30, VIDEO_FORMAT_AV1_MAIN8);
+    int before = idrRequests;
+    LiSetVideoDecoderFrameRate(fps);
+    nowMs += 100;
+    for (int i = 2; i <= cap + 1; i++) offerVideoFrame(&queue, i, false);
+    assert(LiGetPendingVideoFrames() == cap && idrRequests == before);
+    offerVideoFrame(&queue, cap + 2, false);
+    assert(!LiGetPendingVideoFrames() && idrRequests == before + 1);
+    assert(LiGetVideoDecoderDroppedFrames() == (uint32_t)cap + 1);
+    stopBufferedVideo(&queue);
+}
+
+static void decodeBurstGuards(void) {
+    RTP_VIDEO_QUEUE queue;
+    startBufferedVideo(&queue, 90, VIDEO_FORMAT_AV1_MAIN8);
+    int before = idrRequests;
+    // A new gap cannot admit another frame over old queued references.
+    for (int i = 2; i <= 8; i++) offerVideoFrame(&queue, i, false);
+    nowMs += 110;
+    offerVideoFrame(&queue, 9, false);
+    assert(idrRequests == before + 1 && LiGetVideoDecoderDroppedFrames() == 8);
+    stopBufferedVideo(&queue);
+
+    startBufferedVideo(&queue, 90, VIDEO_FORMAT_AV1_MAIN8);
+    nowMs += 110;
+    for (int i = 2; i <= 12; i++, nowMs++) offerVideoFrame(&queue, i, false);
+    consumeVideoFrame(2, DR_OK);
+    consumeVideoFrame(3, DR_OK);
+    // Still below the former high-water mark. Even though the head is
+    // only 34 ms old, the burst window itself expired at 35 ms.
+    nowMs += 25;
+    offerVideoFrame(&queue, 13, false);
+    assert(idrRequests == before + 2 && LiGetVideoDecoderDroppedFrames() == 10);
+    stopBufferedVideo(&queue);
+
+    startBufferedVideo(&queue, 90, VIDEO_FORMAT_AV1_MAIN8);
+    nowMs += 110;
+    for (int i = 2; i <= 12; i++) offerVideoFrame(&queue, i, false);
+    stopVideoDepacketizer();
+    offerVideoFrame(&queue, 13, false);
+    assert(idrRequests == before + 2 && LiGetPendingVideoFrames() == 11);
+    RtpvCleanupQueue(&queue);
+    destroyVideoDepacketizer();
+}
+
+static void fullQueueRestart(int codec) {
+    RTP_VIDEO_QUEUE queue;
+    startBufferedVideo(&queue, 90, codec);
+    int before = idrRequests;
+    for (int i = 2; i <= 8; i++) offerVideoFrame(&queue, i, false);
+    offerVideoFrame(&queue, 9, true);
+    assert(LiGetPendingVideoFrames() == 1 && idrRequests == before);
+    assert(LiGetVideoDecoderDroppedFrames() == 7);
+    offerVideoFrame(&queue, 10, false);
+    consumeVideoFrame(9, DR_OK);
+    consumeVideoFrame(10, DR_OK);
+    assert(LiGetVideoFramesReceived() == 10 && LiGetVideoFrameGaps() == 0);
+    if (codec == VIDEO_FORMAT_H265) {
+        // A CRA has the same general IDR label in the depacketizer, but
+        // leading pictures can depend on old references. Keep recovery safe.
+        const uint8_t cra[] = {
+            0,0,0,1,64,1,128, 0,0,0,1,66,1,128, 0,0,0,1,68,1,128, 0,0,0,1,42,1,128
+        };
+        for (int i = 11; i <= 17; i++) offerVideoFrame(&queue, i, false);
+        offerVideoPayload(&queue, 18, true, cra, sizeof(cra));
+        assert(!LiGetPendingVideoFrames() && idrRequests == before + 1);
+        assert(LiGetVideoDecoderDroppedFrames() == 15);
+        // With genuine burst headroom the same CRA may follow the intact
+        // references, but must not evict them as an IDR would.
+        offerVideoFrame(&queue, 19, true);
+        consumeVideoFrame(19, DR_OK);
+        nowMs += 100;
+        for (int i = 20; i <= 26; i++) offerVideoFrame(&queue, i, false);
+        offerVideoPayload(&queue, 27, true, cra, sizeof(cra));
+        assert(LiGetPendingVideoFrames() == 8 && idrRequests == before + 1);
+        assert(LiGetVideoDecoderDroppedFrames() == 15);
+        for (int i = 20; i <= 27; i++) consumeVideoFrame(i, DR_OK);
+    }
+    stopBufferedVideo(&queue);
+}
+
+static void liveDecoderCapacity(void) {
+    RTP_VIDEO_QUEUE queue;
+    startBufferedVideo(&queue, 30, VIDEO_FORMAT_AV1_MAIN8);
+    int before = idrRequests;
+    // Upshift a running 30 FPS session. Seven reassembled frames now fit at 90 FPS.
+    LiSetVideoDecoderFrameRate(90);
+    LiSetVideoDecoderFrameRate(0);
+    for (int i = 2; i <= 8; i++) offerVideoFrame(&queue, i, false);
+    assert(LiGetPendingVideoFrames() == 7 && idrRequests == before);
+    // Downshift with six frames pending. Keep all references, then drain below
+    // three frames. The *next* stall must use the smaller bound.
+    consumeVideoFrame(2, DR_OK);
+    LiSetVideoDecoderFrameRate(30);
+    offerVideoFrame(&queue, 9, false);
+    assert(LiGetPendingVideoFrames() == 7 && idrRequests == before);
+    for (int i = 3; i <= 7; i++) consumeVideoFrame(i, DR_OK);
+    offerVideoFrame(&queue, 10, false);
+    assert(LiGetPendingVideoFrames() == 3 && idrRequests == before);
+    offerVideoFrame(&queue, 11, false);
+    assert(LiGetPendingVideoFrames() == 0 && idrRequests == before + 1);
+    assert(LiGetVideoDecoderDroppedFrames() == 4);
+    offerVideoFrame(&queue, 12, false);
+    assert(LiGetVideoDecoderDroppedFrames() == 5 && LiGetPendingVideoFrames() == 0);
+    offerVideoFrame(&queue, 13, true);
+    consumeVideoFrame(13, DR_OK);
+    assert(LiGetVideoFramesReceived() == 13 && LiGetVideoFrameGaps() == 0);
+    // A missing frame before FEC completion is a transport gap. A complete
+    // frame waiting on network loss recovery is not a decoder overflow.
+    offerVideoFrame(&queue, 15, false);
+    offerVideoFrame(&queue, 16, true);
+    assert(LiGetVideoFramesReceived() == 15 && LiGetVideoFrameGaps() == 1);
+    assert(LiGetVideoDecoderDroppedFrames() == 5);
+    offerVideoFrame(&queue, 17, false);
+    consumeVideoFrame(16, DR_NEED_IDR);
+    assert(LiGetVideoDecoderDroppedFrames() == 6 && LiGetPendingVideoFrames() == 0);
+    offerVideoFrame(&queue, 18, false);
+    offerVideoFrame(&queue, 19, true);
+    consumeVideoFrame(19, DR_OK);
+    assert(LiGetVideoDecoderDroppedFrames() == 7 && LiGetVideoFrameGaps() == 1);
+    stopVideoDepacketizer();
+    RtpvCleanupQueue(&queue);
+    destroyVideoDepacketizer();
+    // ACKs late in teardown touch no queue storage, and cannot pin the next session.
+    LiSetVideoDecoderFrameRate(90);
+    initializeVideoDepacketizer(StreamConfig.packetSize);
+    RtpvInitializeQueue(&queue);
+    assert(!LiGetVideoFramesReceived() && !LiGetVideoFrameGaps() && !LiGetVideoDecoderDroppedFrames());
+    for (int i = 1; i <= 4; i++) offerVideoFrame(&queue, i, i == 1);
+    assert(LiGetVideoDecoderDroppedFrames() == 4 && !LiGetPendingVideoFrames());
+    stopVideoDepacketizer();
+    RtpvCleanupQueue(&queue);
+    destroyVideoDepacketizer();
+}
+
+static void receiveDeadlines(void) {
+    VIDEO_RECEIVE_TIMING idle = { 0 };
+    idle.startMs = 123;
+    // Empty polls and rejected datagrams do not count as accepted traffic.
+    assert(videoReceiveTimeout(&idle, 10122) == 0);
+    assert(videoReceiveTimeout(&idle, 10123) == ML_ERROR_NO_VIDEO_TRAFFIC);
+    VIDEO_RECEIVE_TIMING partial = { 0 };
+    videoPacketAccepted(&partial, 9000);
+    assert(videoReceiveTimeout(&partial, 18999) == 0);
+    assert(videoReceiveTimeout(&partial, 19000) == ML_ERROR_NO_VIDEO_TRAFFIC);
+    // A trickle of valid fragments cannot keep startup alive forever.
+    VIDEO_RECEIVE_TIMING trickle = partial;
+    videoPacketAccepted(&trickle, 18000);
+    assert(videoReceiveTimeout(&trickle, 19000) == ML_ERROR_NO_VIDEO_FRAME);
+    VIDEO_RECEIVE_TIMING streaming = trickle;
+    streaming.receivedKeyFrame = true;
+    assert(videoReceiveTimeout(&streaming, 19000) == 0);
+    videoPacketAccepted(&streaming, 25789);
+    assert(videoReceiveTimeout(&streaming, 35788) == 0);
+    assert(videoReceiveTimeout(&streaming, 35789) == ML_ERROR_NO_VIDEO_TRAFFIC);
+}
+
+static void wrappedTransportCounters(void) {
+    initializeVideoDepacketizer(1392);
+    recordReassembledVideoFrame(UINT32_MAX - 1);
+    recordReassembledVideoFrame(0);
+    recordReassembledVideoFrame(1);
+    assert(LiGetVideoFramesReceived() == 3 && LiGetVideoFrameGaps() == 1);
+    assert(LiGetVideoDecoderDroppedFrames() == 0);
+    destroyVideoDepacketizer();
+}
+
 int main(void) {
     assert(LI_FF_SOURCE_FRAME_ID_V1 == 0x10000000);
     assert(ML_FF_SOURCE_FRAME_ID_V1 == 0x10);
@@ -406,6 +682,18 @@ int main(void) {
                 for (int supported = 0; supported < 2; ++supported)
                     recoverPacket(caps[c], losses[l], codecs[v], supported != 0);
     sourceIdentityHeaders();
+    liveDecoderCapacity();
+    decodeQueueBurst(VIDEO_FORMAT_AV1_MAIN8);
+    decodeQueueBurst(VIDEO_FORMAT_H265);
+    decodeBurstCap(59940, 9);
+    decodeBurstCap(90, 14);
+    decodeBurstCap(120, 16);
+    decodeBurstGuards();
+    fullQueueRestart(VIDEO_FORMAT_AV1_MAIN8);
+    fullQueueRestart(VIDEO_FORMAT_H264);
+    fullQueueRestart(VIDEO_FORMAT_H265);
+    receiveDeadlines();
+    wrappedTransportCounters();
     authoredHapticsSdpNegotiation();
     return 0;
 }

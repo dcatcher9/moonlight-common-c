@@ -143,8 +143,8 @@ static bool encryptedControlStream;
 static bool hdrEnabled;
 static SS_HDR_METADATA hdrMetadata;
 
-static int intervalGoodFrameCount;
-static int intervalTotalFrameCount;
+static uint32_t intervalReceivedBaseline;
+static uint32_t intervalTotalFrameCount;
 static uint64_t intervalStartTimeMs;
 static int lastIntervalLossPercentage;
 static int lastConnectionStatusUpdate;
@@ -431,7 +431,7 @@ int initializeControlStream(void) {
     lastGoodFrame = 0;
     lastSeenFrame = 0;
     disconnectPending = false;
-    intervalGoodFrameCount = 0;
+    intervalReceivedBaseline = 0;
     intervalTotalFrameCount = 0;
     intervalStartTimeMs = 0;
     lastIntervalLossPercentage = 0;
@@ -513,8 +513,9 @@ void connectionDetectedFrameLoss(uint32_t startFrame, uint32_t endFrame) {
 
 // When we receive a frame, update the number of our current frame
 void connectionReceivedCompleteFrame(uint32_t frameIndex) {
+    // Recovery needs the last frame admitted to the decoder. Connection quality
+    // instead measures post-FEC reception, before local queue or IDR policy.
     lastGoodFrame = frameIndex;
-    intervalGoodFrameCount++;
 }
 
 void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {
@@ -533,10 +534,14 @@ void connectionSendFrameFecStatus(PSS_FRAME_FEC_STATUS fecStatus) {
     }
 }
 
-void connectionSawFrame(uint32_t frameIndex) {
+static void connectionSawFrameAt(uint32_t frameIndex, uint64_t now) {
     LC_ASSERT_VT(!isBefore16(frameIndex, lastSeenFrame));
 
-    uint64_t now = PltGetMillis();
+    // Several FEC blocks can belong to one frame. Never close a window between
+    // the first block (which counted this frame) and reassembly of the last.
+    if (frameIndex == lastSeenFrame) {
+        return;
+    }
 
     // Suppress connection status warnings for the first sampling period
     // to allow the network and host to settle.
@@ -551,9 +556,12 @@ void connectionSawFrame(uint32_t frameIndex) {
     }
 
     if (now - intervalStartTimeMs >= CONN_STATUS_SAMPLE_PERIOD) {
+        uint32_t received = LiGetVideoFramesReceived();
         if (intervalTotalFrameCount != 0) {
             // Notify the client of connection status changes based on frame loss rate
-            int frameLossPercent = 100 - (intervalGoodFrameCount * 100) / intervalTotalFrameCount;
+            uint32_t good = received - intervalReceivedBaseline;
+            int frameLossPercent = good >= intervalTotalFrameCount ? 0 :
+                    100 - (int)((uint64_t)good * 100 / intervalTotalFrameCount);
             if (lastConnectionStatusUpdate != CONN_STATUS_POOR &&
                     (frameLossPercent >= CONN_IMMEDIATE_POOR_LOSS_RATE ||
                      (frameLossPercent >= CONN_CONSECUTIVE_POOR_LOSS_RATE && lastIntervalLossPercentage >= CONN_CONSECUTIVE_POOR_LOSS_RATE))) {
@@ -572,11 +580,16 @@ void connectionSawFrame(uint32_t frameIndex) {
 
         // Reset interval
         intervalStartTimeMs = now;
-        intervalGoodFrameCount = intervalTotalFrameCount = 0;
+        intervalReceivedBaseline = received;
+        intervalTotalFrameCount = 0;
     }
 
     intervalTotalFrameCount += frameIndex - lastSeenFrame;
     lastSeenFrame = frameIndex;
+}
+
+void connectionSawFrame(uint32_t frameIndex) {
+    connectionSawFrameAt(frameIndex, PltGetMillis());
 }
 
 // Reads an NV control stream packet from the TCP connection
@@ -754,7 +767,18 @@ static bool isPacketSentWaitingForAck(ENetPacket* packet) {
     return false;
 }
 
-static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
+// An ENet service failure is local transport loss, just like an unexpected
+// disconnect. Keep its socket error in the log only. A positive errno (e.g.
+// EPERM during Android idle) can otherwise look like a host termination code.
+// Packet construction, encryption, and legacy TCP failures never set enetError.
+static void terminateControlFailure(const char* operation, int enetError) {
+    int error = enetError != 0 ? enetError : LastSocketFail();
+    Limelog("%s failed: %d\n", operation, error);
+    ListenerCallbacks.connectionTerminated(enetError != 0 ? -1 : error);
+}
+
+static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData,
+                            int* enetError) {
     ENetPacket* enetPacket;
     int err;
 
@@ -864,6 +888,12 @@ static bool sendMessageEnet(short ptype, short paylen, const void* payload, uint
         }
     }
 
+    // Only enet_host_service() can fail after the packet was queued. Save
+    // errno before unlocking or logging can overwrite it on the calling thread.
+    if (err < 0 && packetQueued && enetError != NULL) {
+        *enetError = LastSocketFail();
+    }
+
     // Remove the free callback now that the packet was sent
     if (!packetFreed) {
         enetPacket->userData = NULL;
@@ -908,6 +938,14 @@ static bool sendMessageTcp(short ptype, short paylen, const void* payload) {
     return true;
 }
 
+static bool sendControlMessage(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData,
+                               int* enetError) {
+    if (AppVersionQuad[0] >= 5) {
+        return sendMessageEnet(ptype, paylen, payload, channelId, flags, moreData, enetError);
+    }
+    return sendMessageTcp(ptype, paylen, payload);
+}
+
 #ifdef LC_CONTROL_TELEMETRY_TEST
 // Keep the production subscription writer and callback queue under test without sockets.
 extern bool LiTestControlSend(short ptype, short paylen, const void* payload,
@@ -915,37 +953,18 @@ extern bool LiTestControlSend(short ptype, short paylen, const void* payload,
 #define sendMessageAndForget LiTestControlSend
 #else
 static bool sendMessageAndForget(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
-    bool ret;
-
-    // Unlike regular sockets, ENet sockets aren't safe to invoke from multiple
-    // threads at once. We have to synchronize them with a lock.
-    if (AppVersionQuad[0] >= 5) {
-        ret = sendMessageEnet(ptype, paylen, payload, channelId, flags, moreData);
-    }
-    else {
-        ret = sendMessageTcp(ptype, paylen, payload);
-    }
-
-    return ret;
+    return sendControlMessage(ptype, paylen, payload, channelId, flags, moreData, NULL);
 }
 
 #endif
 
-static bool sendMessageAndDiscardReply(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData) {
-    if (AppVersionQuad[0] >= 5) {
-        if (!sendMessageEnet(ptype, paylen, payload, channelId, flags, moreData)) {
-            return false;
-        }
+static bool sendMessageAndDiscardReply(short ptype, short paylen, const void* payload, uint8_t channelId, uint32_t flags, bool moreData,
+                                       int* enetError) {
+    if (!sendControlMessage(ptype, paylen, payload, channelId, flags, moreData, enetError)) {
+        return false;
     }
-    else {
-        PNVCTL_TCP_PACKET_HEADER reply;
-
-        if (!sendMessageTcp(ptype, paylen, payload)) {
-            return false;
-        }
-
-        // Discard the response
-        reply = readNvctlPacketTcp();
+    if (AppVersionQuad[0] < 5) {
+        PNVCTL_TCP_PACKET_HEADER reply = readNvctlPacketTcp();
         if (reply == NULL) {
             return false;
         }
@@ -1410,6 +1429,13 @@ static bool dispatchStreamGammaAck(PNVCTL_ENET_PACKET_HEADER_V1 packet, int pack
     return true;
 }
 
+// Capture the errno under the mutex, but dispatch the callback after unlocking.
+static int serviceControlStream(ENetEvent* event, enet_uint32 timeoutMs, int* enetError) {
+    int result = serviceEnetHost(client, event, timeoutMs);
+    *enetError = result < 0 ? LastSocketFail() : 0;
+    return result;
+}
+
 static void controlReceiveThreadFunc(void* context) {
     int err;
 
@@ -1425,7 +1451,8 @@ static void controlReceiveThreadFunc(void* context) {
         PltLockMutex(&enetMutex);
 
         // Poll for new packets and process retransmissions
-        err = serviceEnetHost(client, &event, 0);
+        int enetError;
+        err = serviceControlStream(&event, 0, &enetError);
 
         // Compute the next time we need to wake up to handle
         // the RTO timer or a ping.
@@ -1468,7 +1495,7 @@ static void controlReceiveThreadFunc(void* context) {
                 // Wait 100 ms for pending receives after a disconnect and
                 // 1 second for the pending disconnect to be processed after
                 // removing the intercept callback.
-                err = serviceEnetHost(client, &event, client->intercept ? 100 : 1000);
+                err = serviceControlStream(&event, client->intercept ? 100 : 1000, &enetError);
                 if (err == 0) {
                     if (client->intercept) {
                         // Now that no pending receive events remain, we can
@@ -1503,12 +1530,8 @@ static void controlReceiveThreadFunc(void* context) {
         }
 
         if (err < 0) {
-            // The error from serviceEnetHost() should be propagated via LastSocketError()
             LC_ASSERT(err == -1);
-
-            err = LastSocketFail();
-            Limelog("Control stream connection failed: %d\n", err);
-            ListenerCallbacks.connectionTerminated(err);
+            terminateControlFailure("Control stream connection", enetError);
             return;
         }
 
@@ -1715,6 +1738,7 @@ static void controlReceiveThreadFunc(void* context) {
 
 static void lossStatsThreadFunc(void* context) {
     BYTE_BUFFER byteBuffer;
+    int enetError = 0;
 
     if (usePeriodicPing) {
         char periodicPingPayload[8];
@@ -1738,9 +1762,8 @@ static void lossStatsThreadFunc(void* context) {
                                          &queuedFrameStatus->fecStatus,
                                          CTRL_CHANNEL_GENERIC,
                                          ENET_PACKET_FLAG_UNSEQUENCED,
-                                         LbqGetItemCount(&frameFecStatusQueue) > 0)) {
-                        Limelog("Loss Stats: Sending frame FEC status message failed: %d\n", (int)LastSocketError());
-                        ListenerCallbacks.connectionTerminated(LastSocketFail());
+                                         LbqGetItemCount(&frameFecStatusQueue) > 0, &enetError)) {
+                        terminateControlFailure("Loss Stats: Sending frame FEC status message", enetError);
                         free(queuedFrameStatus);
                         return;
                     }
@@ -1755,14 +1778,9 @@ static void lossStatsThreadFunc(void* context) {
             // regularly. This only happens when an ACK is received to a reliable packet.
             // Since the other traffic on this channel is unsequenced, it doesn't really
             // cause any negative HOL blocking side-effects.
-            if (!sendMessageAndForget(0x0200,
-                                      sizeof(periodicPingPayload),
-                                      periodicPingPayload,
-                                      CTRL_CHANNEL_GENERIC,
-                                      ENET_PACKET_FLAG_RELIABLE,
-                                      false)) {
-                Limelog("Loss Stats: Transaction failed: %d\n", (int)LastSocketError());
-                ListenerCallbacks.connectionTerminated(LastSocketFail());
+            if (!sendControlMessage(0x0200, sizeof(periodicPingPayload), periodicPingPayload,
+                                    CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false, &enetError)) {
+                terminateControlFailure("Loss Stats: Transaction", enetError);
                 return;
             }
 
@@ -1795,15 +1813,14 @@ static void lossStatsThreadFunc(void* context) {
             BbPut32(&byteBuffer, 0x14);
 
             // Send the message (and don't expect a response)
-            if (!sendMessageAndForget(packetTypes[IDX_LOSS_STATS],
-                                      payloadLengths[IDX_LOSS_STATS],
-                                      lossStatsPayload,
-                                      CTRL_CHANNEL_GENERIC,
-                                      0,
-                                      false)) {
+            if (!sendControlMessage(packetTypes[IDX_LOSS_STATS],
+                                    payloadLengths[IDX_LOSS_STATS],
+                                    lossStatsPayload,
+                                    CTRL_CHANNEL_GENERIC,
+                                    0,
+                                    false, &enetError)) {
                 free(lossStatsPayload);
-                Limelog("Loss Stats: Transaction failed: %d\n", (int)LastSocketError());
-                ListenerCallbacks.connectionTerminated(LastSocketFail());
+                terminateControlFailure("Loss Stats: Transaction", enetError);
                 return;
             }
 
@@ -1816,6 +1833,7 @@ static void lossStatsThreadFunc(void* context) {
 }
 
 static void requestIdrFrame(void) {
+    int enetError = 0;
     // If this server does not have a known IDR frame request
     // message, we'll accomplish the same thing by creating a
     // reference frame invalidation request.
@@ -1840,9 +1858,8 @@ static void requestIdrFrame(void) {
                                         payload,
                                         CTRL_CHANNEL_URGENT,
                                         ENET_PACKET_FLAG_RELIABLE,
-                                        false)) {
-            Limelog("Request IDR Frame: Transaction failed: %d\n", (int)LastSocketError());
-            ListenerCallbacks.connectionTerminated(LastSocketFail());
+                                        false, &enetError)) {
+            terminateControlFailure("Request IDR Frame: Transaction", enetError);
             return;
         }
     }
@@ -1853,9 +1870,8 @@ static void requestIdrFrame(void) {
                                         preconstructedPayloads[IDX_REQUEST_IDR_FRAME],
                                         CTRL_CHANNEL_URGENT,
                                         ENET_PACKET_FLAG_RELIABLE,
-                                        false)) {
-            Limelog("Request IDR Frame: Transaction failed: %d\n", (int)LastSocketError());
-            ListenerCallbacks.connectionTerminated(LastSocketFail());
+                                        false, &enetError)) {
+            terminateControlFailure("Request IDR Frame: Transaction", enetError);
             return;
         }
     }
@@ -1865,6 +1881,7 @@ static void requestIdrFrame(void) {
 
 static void requestInvalidateReferenceFrames(uint32_t startFrame, uint32_t endFrame) {
     int64_t payload[3];
+    int enetError = 0;
 
     LC_ASSERT(startFrame <= endFrame);
     LC_ASSERT(isReferenceFrameInvalidationEnabled());
@@ -1878,9 +1895,8 @@ static void requestInvalidateReferenceFrames(uint32_t startFrame, uint32_t endFr
                                     sizeof(payload),
                                     payload, CTRL_CHANNEL_URGENT,
                                     ENET_PACKET_FLAG_RELIABLE,
-                                    false)) {
-        Limelog("Request Invaldiate Reference Frames: Transaction failed: %d\n", (int)LastSocketError());
-        ListenerCallbacks.connectionTerminated(LastSocketFail());
+                                    false, &enetError)) {
+        terminateControlFailure("Request Invalidate Reference Frames: Transaction", enetError);
         return;
     }
 
@@ -2168,7 +2184,7 @@ int startControlStream(void) {
                                     preconstructedPayloads[IDX_START_A],
                                     CTRL_CHANNEL_GENERIC,
                                     ENET_PACKET_FLAG_RELIABLE,
-                                    false)) {
+                                    false, NULL)) {
         Limelog("Start A failed: %d\n", (int)LastSocketError());
         err = LastSocketFail();
         stopping = true;
@@ -2202,7 +2218,7 @@ int startControlStream(void) {
                                     preconstructedPayloads[IDX_START_B],
                                     CTRL_CHANNEL_GENERIC,
                                     ENET_PACKET_FLAG_RELIABLE,
-                                    false)) {
+                                    false, NULL)) {
         Limelog("Start B failed: %d\n", (int)LastSocketError());
         err = LastSocketFail();
         stopping = true;

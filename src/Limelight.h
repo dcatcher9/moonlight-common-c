@@ -446,10 +446,8 @@ typedef void(*ConnListenerConnectionTerminatedWithSession)(int errorCode, uint64
 // PC has exited.
 #define ML_ERROR_GRACEFUL_TERMINATION 0
 
-// This error is passed to ConnListenerConnectionTerminated() if no video data
-// was ever received for this connection after waiting several seconds. It likely
-// indicates a problem with traffic on UDP 47998 due to missing or incorrect
-// firewall or port forwarding rules.
+// This error is passed to ConnListenerConnectionTerminated() if no valid video
+// traffic arrived for several seconds, either at startup or during streaming.
 #define ML_ERROR_NO_VIDEO_TRAFFIC -100
 
 // This error is passed to ConnListenerConnectionTerminated() if a fully formed
@@ -1028,6 +1026,19 @@ int LiFindExternalAddressIP4(const char* stunServer, unsigned short stunPort, un
 // Returns the number of queued video frames ready for delivery. Only relevant
 // if CAPABILITY_DIRECT_SUBMIT is not set for the video renderer.
 int LiGetPendingVideoFrames(void);
+
+// Apply a live, acknowledged effective rate to buffered video submission. Call only for
+// the current session. Does not change the negotiated stream or the display preference.
+void LiSetVideoDecoderFrameRate(int fps);
+
+// Per-stream cumulative frame counters, reset on initialization. Compute unsigned deltas.
+// The first two describe RTP after FEC, before any local decoder policy. Gaps are missing
+// frame numbers between complete frames (including possible sender skips), not packet loss.
+uint32_t LiGetVideoFramesReceived(void);
+uint32_t LiGetVideoFrameGaps(void);
+// Complete frames discarded by local decoder queue overflow/refresh and its IDR wait.
+// Excludes frames already handed to the renderer and frames freed only for teardown.
+uint32_t LiGetVideoDecoderDroppedFrames(void);
 
 // Returns the number of queued audio frames ready for delivery. Only relevant
 // if CAPABILITY_DIRECT_SUBMIT is not set for the audio renderer. For most uses,

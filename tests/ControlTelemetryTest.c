@@ -18,6 +18,48 @@ static int callbacks;
 static uint8_t observed[3][HOST_SBS_TELEMETRY_STATE_SIZE];
 static int depthCallbacks;
 static int gameCallbacks;
+static uint32_t receivedFrames;
+static int connectionUpdates;
+static int connectionStatus;
+
+uint32_t LiGetVideoFramesReceived(void) { return receivedFrames; }
+
+static void receiveConnectionStatus(int status) {
+    connectionUpdates++;
+    connectionStatus = status;
+}
+
+static void testConnectionQualityBeforeDecoder(void) {
+    const uint64_t window = CONN_STATUS_SAMPLE_PERIOD;
+    ListenerCallbacks.connectionStatusUpdate = receiveConnectionStatus;
+    connectionSawFrameAt(1, 0);
+    receivedFrames++;
+    connectionReceivedCompleteFrame(1);
+    // All ten frames arrived, but a local queue flush and subsequent IDR wait
+    // prevented decoder admission. Neither should imply a poor network.
+    for (uint32_t i = 2; i < 12; i++) {
+        connectionSawFrameAt(i, window + i);
+        if (i == 11) {
+            connectionSawFrameAt(i, window * 2 + 2); // last FEC block in next window
+        }
+        receivedFrames++;
+    }
+    connectionSawFrameAt(12, window * 2 + 3);
+    assert(connectionUpdates == 0 && lastIntervalLossPercentage == 0);
+    assert(lastGoodFrame == 1);
+    // Actual transport loss still raises a warning, then a clean interval clears it.
+    receivedFrames++;
+    connectionSawFrameAt(15, window * 2 + 4);
+    receivedFrames++;
+    connectionSawFrameAt(16, window * 3 + 3);
+    assert(connectionUpdates == 1 && connectionStatus == CONN_STATUS_POOR);
+    assert(lastIntervalLossPercentage == 50);
+    receivedFrames++;
+    connectionReceivedCompleteFrame(16);
+    connectionSawFrameAt(17, window * 4 + 3);
+    assert(connectionUpdates == 2 && connectionStatus == CONN_STATUS_OKAY);
+    assert(lastGoodFrame == 16);
+}
 
 // Platform lifecycle hooks must remain unused in this in-process fixture.
 int initializePlatformSockets(void) { assert(false); return -1; }
@@ -26,6 +68,98 @@ void enterLowLatencyMode(void) { assert(false); }
 void exitLowLatencyMode(void) { assert(false); }
 int enet_initialize(void) { assert(false); return -1; }
 void enet_deinitialize(void) { assert(false); }
+bool supportsDs5HapticsPcm(uint32_t features) { assert(false); return false; }
+bool supportsDs5HapticsIrV2(uint32_t features) { assert(false); return false; }
+bool processDs5HapticsStreamPacket(const uint8_t* data, int size, Ds5HapticsStreamCallback callback, void* ctx) {
+    assert(false);
+    return false;
+}
+bool processDs5HapticsIrStreamPacket(const uint8_t* data, int size, Ds5HapticsIrStreamCallback callback, void* ctx) {
+    assert(false);
+    return false;
+}
+
+// Drive the actual receive and periodic-ping loops. Local EPERM and a host
+// termination with the same numeric value must reach the client differently.
+static int terminations, lastTermination;
+static uint16_t hostReason;
+static bool failPacketCreation;
+static ENetPacket packet;
+static uint8_t pingData[32];
+
+static void onTerminated(int reason) {
+    terminations++;
+    lastTermination = reason;
+}
+
+int serviceEnetHost(ENetHost* host, ENetEvent* event, enet_uint32 timeout) {
+    assert(event && !timeout);
+    if (!hostReason) {
+        SetLastSocketError(1);
+        return -1;
+    }
+    uint16_t message[] = {LE16(0x0100), LE16(hostReason)};
+    packet.dataLength = sizeof(message);
+    packet.data = malloc(sizeof(message));
+    assert(packet.data);
+    memcpy(packet.data, message, sizeof(message));
+    event->type = ENET_EVENT_TYPE_RECEIVE;
+    event->packet = &packet;
+    return 1;
+}
+
+void enet_peer_disconnect_now(ENetPeer* p, enet_uint32 data) { assert(hostReason); }
+int enet_socket_wait(ENetSocket socket, enet_uint32* condition, enet_uint32 timeout) { assert(false); return -1; }
+void enet_packet_destroy(ENetPacket* p) { assert(p == &packet && p->data == NULL); }
+ENetPacket* enet_packet_create(const void* data, size_t length, enet_uint32 flags) {
+    assert(!data && length <= sizeof(pingData));
+    if (failPacketCreation) {
+        SetLastSocketError(12); // ENOMEM on Android, not an ENet service failure.
+        return NULL;
+    }
+    packet.data = pingData;
+    packet.dataLength = length;
+    return &packet;
+}
+int enet_peer_send(ENetPeer* p, enet_uint8 channel, ENetPacket* outgoing) {
+    assert(outgoing == &packet);
+    return 0;
+}
+int enet_host_service(ENetHost* host, ENetEvent* event, enet_uint32 timeout) {
+    assert(!event && !timeout);
+    SetLastSocketError(1);
+    return -1;
+}
+
+static void testControlErrorOrigin(void) {
+    ENetPeer testPeer = {0};
+    peer = &testPeer;
+    packetTypes = (short*)packetTypesGen7;
+    assert(PltCreateMutex(&enetMutex) == 0);
+    ListenerCallbacks.connectionTerminated = onTerminated;
+    controlReceiveThreadFunc(NULL);
+    assert(terminations == 1 && lastTermination == -1);
+
+    usePeriodicPing = true;
+    assert(LbqInitializeLinkedBlockingQueue(&frameFecStatusQueue, 2) == 0);
+    lossStatsThreadFunc(NULL);
+    assert(terminations == 2 && lastTermination == -1);
+    failPacketCreation = true;
+    lossStatsThreadFunc(NULL);
+    assert(terminations == 3 && lastTermination == 12);
+    failPacketCreation = false;
+    assert(LbqDestroyLinkedBlockingQueue(&frameFecStatusQueue) == NULL);
+
+    hostReason = 1;
+    controlReceiveThreadFunc(NULL);
+    assert(terminations == 4 && lastTermination == 1);
+    hostReason = 0x0100;
+    lastSeenFrame = 1;
+    controlReceiveThreadFunc(NULL);
+    assert(terminations == 5 && lastTermination == ML_ERROR_GRACEFUL_TERMINATION);
+    PltDeleteMutex(&enetMutex);
+    peer = NULL;
+}
 
 bool LiTestControlSend(short ptype, short paylen, const void* payload,
                        uint8_t channelId, uint32_t flags, bool moreData) {
@@ -234,5 +368,7 @@ int main(void) {
     assert(LI_FF_GAME_PROVIDER_V1 == 0x02000000 && ML_FF_GAME_PROVIDER_V1 == 0x80);
     testGameModeNegotiationAndWire();
     testGameSourceStatusValidation();
+    testConnectionQualityBeforeDecoder();
+    testControlErrorOrigin();
     return 0;
 }
