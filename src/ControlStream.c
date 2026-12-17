@@ -2534,7 +2534,7 @@ int LiSendHostSbsDepthPad(uint8_t source, float strength, int adjustment) {
     uint8_t payload[8];
     uint32_t strengthBits;
     if (!LiIsHostSbsStrengthSupported() || source > HOST_SBS_STRENGTH_SOURCE_GAME ||
-            adjustment < -20 || adjustment > 40 || (adjustment && !LiIsHostSbsDepthPadSupported()) ||
+            adjustment < -20 || adjustment > 80 || (adjustment && !LiIsHostSbsDepthPadSupported()) ||
             !isfinite(strength) ||
             strength < HOST_SBS_STRENGTH_MIN || strength > HOST_SBS_STRENGTH_MAX) {
         return -1;
