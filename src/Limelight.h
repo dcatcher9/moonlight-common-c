@@ -568,12 +568,12 @@ int LiSendStreamGamma(uint8_t mode, uint32_t requestId);
 
 // Host SBS strength v1: reliable 0x300E request with no acknowledgement, negotiated by the
 // host's SDP attribute alone. The source names whose strength it is; the host keeps the last
-// value of each source for the session. The strength must be finite and within 1.5..2.5.
+// value of each source for the session. The strength must be finite and within 1.5..3.5.
 // Returns -1 when unsupported or when the source or the value is refused.
 #define HOST_SBS_STRENGTH_SOURCE_HOST_AI 0
 #define HOST_SBS_STRENGTH_SOURCE_GAME 1
 #define HOST_SBS_STRENGTH_MIN 1.5f
-#define HOST_SBS_STRENGTH_MAX 2.5f
+#define HOST_SBS_STRENGTH_MAX 3.5f
 bool LiIsHostSbsStrengthSupported(void);
 int LiSendHostSbsStrength(uint8_t source, float strength);
 
