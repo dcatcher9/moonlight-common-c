@@ -575,6 +575,8 @@ int LiSendStreamGamma(uint8_t mode, uint32_t requestId);
 #define HOST_SBS_STRENGTH_MIN 1.5f
 #define HOST_SBS_STRENGTH_MAX 3.5f
 bool LiIsHostSbsStrengthSupported(void);
+bool LiIsHostSbsDepthPadSupported(void);
+int LiSendHostSbsDepthPad(uint8_t source, float strength, int adjustment);
 int LiSendHostSbsStrength(uint8_t source, float strength);
 
 // Authored DualSense haptics captured from the host's virtual USB audio
