@@ -21,12 +21,12 @@ extern SOCKADDR_LEN AddrLen;
 extern int AppVersionQuad[4];
 extern STREAM_CONFIGURATION StreamConfig;
 extern unsigned int StreamGammaVersion;
+extern unsigned int HostSbsStrengthVersion;
 
 // Independent extension negotiation is exact and unambiguous; the legacy numeric SDP helper
-// accepts numeric prefixes and is intentionally not used for this capability.
-static inline bool supportsStreamGammaV1Sdp(const char* payload) {
-    const char prefix[] = "a=x-ss-video.streamGammaVersion:";
-    const size_t prefixLength = sizeof(prefix) - 1;
+// accepts numeric prefixes and is intentionally not used for these capabilities.
+static inline bool sdpAttributeIsExactlyOne(const char* payload, const char* prefix,
+                                            size_t prefixLength) {
     unsigned int matches = 0;
     bool versionOne = false;
     if (payload == NULL) return false;
@@ -42,6 +42,16 @@ static inline bool supportsStreamGammaV1Sdp(const char* payload) {
         payload = end + 1;
     }
     return matches == 1 && versionOne;
+}
+
+static inline bool supportsStreamGammaV1Sdp(const char* payload) {
+    const char prefix[] = "a=x-ss-video.streamGammaVersion:";
+    return sdpAttributeIsExactlyOne(payload, prefix, sizeof(prefix) - 1);
+}
+
+static inline bool supportsHostSbsStrengthV1Sdp(const char* payload) {
+    const char prefix[] = "a=x-ss-video.hostSbsStrengthVersion:";
+    return sdpAttributeIsExactlyOne(payload, prefix, sizeof(prefix) - 1);
 }
 extern CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 extern DECODER_RENDERER_CALLBACKS VideoCallbacks;

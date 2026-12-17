@@ -10,6 +10,7 @@ int AppVersionQuad[4] = {7, 1, 500, -1};
 CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 uint32_t SunshineFeatureFlags;
 unsigned int StreamGammaVersion;
+unsigned int HostSbsStrengthVersion;
 
 int initializePlatformSockets(void) { assert(false); return -1; }
 void cleanupPlatformSockets(void) { assert(false); }

@@ -566,6 +566,17 @@ typedef void(*ConnListenerStreamGammaAck)(uint8_t status, uint8_t requestedMode,
 bool LiIsStreamGammaSupported(void);
 int LiSendStreamGamma(uint8_t mode, uint32_t requestId);
 
+// Host SBS strength v1: reliable 0x300E request with no acknowledgement, negotiated by the
+// host's SDP attribute alone. The source names whose strength it is; the host keeps the last
+// value of each source for the session. The strength must be finite and within 1.5..2.5.
+// Returns -1 when unsupported or when the source or the value is refused.
+#define HOST_SBS_STRENGTH_SOURCE_HOST_AI 0
+#define HOST_SBS_STRENGTH_SOURCE_GAME 1
+#define HOST_SBS_STRENGTH_MIN 1.5f
+#define HOST_SBS_STRENGTH_MAX 2.5f
+bool LiIsHostSbsStrengthSupported(void);
+int LiSendHostSbsStrength(uint8_t source, float strength);
+
 // Authored DualSense haptics captured from the host's virtual USB audio
 // endpoint. PCM is signed 16-bit little-endian, interleaved haptic-left then
 // haptic-right. The buffer is valid only for the duration of the callback.

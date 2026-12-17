@@ -2517,6 +2517,29 @@ int LiSendStreamGamma(uint8_t mode, uint32_t requestId) {
         CTRL_CHANNEL_SERVERCTL, ENET_PACKET_FLAG_RELIABLE, false);
 }
 
+bool LiIsHostSbsStrengthSupported(void) {
+    return HostSbsStrengthVersion == 1 && packetTypes == packetTypesGen7Enc;
+}
+
+int LiSendHostSbsStrength(uint8_t source, float strength) {
+    BYTE_BUFFER bb;
+    uint8_t payload[8];
+    uint32_t strengthBits;
+    if (!LiIsHostSbsStrengthSupported() || source > HOST_SBS_STRENGTH_SOURCE_GAME ||
+            !isfinite(strength) ||
+            strength < HOST_SBS_STRENGTH_MIN || strength > HOST_SBS_STRENGTH_MAX) {
+        return -1;
+    }
+    memcpy(&strengthBits, &strength, sizeof(strengthBits));
+    BbInitializeWrappedBuffer(&bb, (char*)payload, 0, sizeof(payload), BYTE_ORDER_LITTLE);
+    BbPut8(&bb, 1);
+    BbPut8(&bb, source);
+    BbPut16(&bb, 0);
+    BbPut32(&bb, strengthBits);
+    return sendMessageAndForget(0x300E, sizeof(payload), payload,
+        CTRL_CHANNEL_SERVERCTL, ENET_PACKET_FLAG_RELIABLE, false);
+}
+
 int LiSendHostSbsTelemetrySubscription(bool enabled, bool focused,
                                        uint16_t requestId, uint16_t intervalMs) {
     BYTE_BUFFER bb;

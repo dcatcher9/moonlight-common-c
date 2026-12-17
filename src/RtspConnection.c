@@ -17,6 +17,7 @@ static bool useEnet;
 static char* controlStreamId;
 static bool encryptedRtspEnabled;
 unsigned int StreamGammaVersion;
+unsigned int HostSbsStrengthVersion;
 
 static PPLT_CRYPTO_CONTEXT encryptionCtx;
 static PPLT_CRYPTO_CONTEXT decryptionCtx;
@@ -932,6 +933,7 @@ bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
 // Perform RTSP Handshake with the streaming server machine as part of the connection process
 int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     StreamGammaVersion = 0;
+    HostSbsStrengthVersion = 0;
     int ret;
 
     LC_ASSERT(RtspPortNumber != 0);
@@ -1150,6 +1152,12 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         if (IS_SUNSHINE() && ListenerCallbacks.streamGammaAck != NULL &&
                 supportsStreamGammaV1Sdp(response.payload)) {
             StreamGammaVersion = 1;
+        }
+
+        // Host SBS strength v1 has no acknowledgement, so the exact host attribute is enough
+        HostSbsStrengthVersion = 0;
+        if (IS_SUNSHINE() && supportsHostSbsStrengthV1Sdp(response.payload)) {
+            HostSbsStrengthVersion = 1;
         }
 
         // Look for the Sunshine encryption flags in the SDP attributes

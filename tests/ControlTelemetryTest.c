@@ -10,6 +10,7 @@ int AppVersionQuad[4] = {7, 1, 500, -1};
 CONNECTION_LISTENER_CALLBACKS ListenerCallbacks;
 uint32_t SunshineFeatureFlags;
 unsigned int StreamGammaVersion;
+unsigned int HostSbsStrengthVersion;
 static int sends;
 static uint8_t subscription[8];
 static int modeSends;
