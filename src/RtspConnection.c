@@ -1157,7 +1157,8 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         // Host SBS strength v1 has no acknowledgement, so the exact host attribute is enough
         HostSbsStrengthVersion = 0;
         if (IS_SUNSHINE() && supportsHostSbsStrengthV1Sdp(response.payload)) {
-            HostSbsStrengthVersion = supportsHostSbsDepthPadSdp(response.payload) ? 2 : 1;
+            HostSbsStrengthVersion = supportsHostSbsDepthPadSdp(response.payload) ?
+                    (supportsHostSbsVolumeSdp(response.payload) ? 3 : 2) : 1;
         }
 
         // Look for the Sunshine encryption flags in the SDP attributes

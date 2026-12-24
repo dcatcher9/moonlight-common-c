@@ -53,6 +53,10 @@ static inline bool supportsHostSbsStrengthV1Sdp(const char* payload) {
     const char prefix[] = "a=x-ss-video.hostSbsStrengthVersion:";
     return sdpAttributeIsExactlyOne(payload, prefix, sizeof(prefix) - 1);
 }
+static inline bool supportsHostSbsVolumeSdp(const char* payload) {
+    const char prefix[] = "a=x-ss-video.hostSbsVolumeVersion:";
+    return sdpAttributeIsExactlyOne(payload, prefix, sizeof(prefix) - 1);
+}
 static inline bool supportsHostSbsDepthPadSdp(const char* payload) {
     const char prefix[] = "a=x-ss-video.hostSbsDepthPadVersion:";
     return sdpAttributeIsExactlyOne(payload, prefix, sizeof(prefix) - 1);

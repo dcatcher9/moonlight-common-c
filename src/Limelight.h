@@ -576,6 +576,8 @@ int LiSendStreamGamma(uint8_t mode, uint32_t requestId);
 #define HOST_SBS_STRENGTH_MAX 3.5f
 bool LiIsHostSbsStrengthSupported(void);
 bool LiIsHostSbsDepthPadSupported(void);
+bool LiIsHostSbsVolumeSupported(void);
+int LiSendHostSbsVolume(uint8_t source, float strength, int adjustment, int volume);
 int LiSendHostSbsDepthPad(uint8_t source, float strength, int adjustment);
 int LiSendHostSbsStrength(uint8_t source, float strength);
 
